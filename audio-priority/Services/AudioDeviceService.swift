@@ -188,7 +188,7 @@ final class AudioDeviceService: @unchecked Sendable {
             &volume
         )
 
-        return status == noErr ? volume : nil
+        return status == noErr && volume.isFinite ? volume : nil
     }
 
     func startListening() {
