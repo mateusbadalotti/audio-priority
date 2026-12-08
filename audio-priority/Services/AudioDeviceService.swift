@@ -188,7 +188,9 @@ final class AudioDeviceService: @unchecked Sendable {
             &volume
         )
 
-        return status == noErr && volume.isFinite ? volume : nil
+        guard status == noErr else { return nil }
+        // Some devices report a -inf dB (silent) gain as an infinite volume.
+        return volume.isFinite ? volume : 0
     }
 
     func startListening() {
