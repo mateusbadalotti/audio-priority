@@ -7,26 +7,39 @@ private enum VolumeConstants {
     static let maxVolume: Float = 1
     static let percentScale: Float = 100
     static let percentTextWidth: CGFloat = 36
-    static let range: ClosedRange<Double> = Double(minVolume)...Double(maxVolume)
     static let scrollStep: Float = 0.02
-    static let updateDebounceInterval: TimeInterval = 0.03
-    static let smoothAnimationDuration: Double = 0.08
+    static let muteAnimationSpeed = 1.5
     static let lowVolumeThreshold: Float = 0.33
     static let midVolumeThreshold: Float = 0.66
 }
 
 struct MenuBarView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(AudioManager.self) private var audioManager
 
     var body: some View {
-        LiquidGlassGroup(spacing: LiquidGlassMetrics.sectionSpacing) {
-            VStack(spacing: LiquidGlassMetrics.sectionSpacing) {
-                SpeakersPanel()
-                MicrophonesPanel()
-                FooterPanel()
+        VStack(spacing: LiquidGlassMetrics.sectionSpacing) {
+            SpeakersPanel()
+            MicrophonesPanel()
+            if let device = audioManager.failedSelection {
+                HStack {
+                    Label("Could not switch to \(device.name).", systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .lineLimit(2)
+                    Spacer()
+                    Button {
+                        audioManager.failedSelection = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss")
+                }
+                .padding(.horizontal, LiquidGlassMetrics.panelPadding)
             }
-            .padding(LiquidGlassMetrics.outerPadding)
+            FooterPanel()
         }
+        .padding(LiquidGlassMetrics.outerPadding)
         .frame(width: LiquidGlassMetrics.popoverWidth)
         .background(
             Color(nsColor: .windowBackgroundColor)
@@ -42,14 +55,16 @@ private struct SpeakersPanel: View {
         DeviceSectionView(
             devices: audioManager.speakerDevices,
             currentDeviceId: audioManager.currentOutputId,
-            emptyMessage: "No speakers connected",
+            ignoredDevices: audioManager.hiddenSpeakerDevices,
+            type: .output,
             onMove: audioManager.moveSpeakerDevice,
-            onSelect: audioManager.setOutputDevice,
+            onSelect: audioManager.selectDevice,
             onHide: audioManager.hideDevice,
             onRename: audioManager.renameDevice,
             onRestoreName: audioManager.restoreOriginalName
         ) {
             OutputVolumeSliderView()
+                .id(audioManager.currentOutputId)
         }
     }
 }
@@ -61,14 +76,16 @@ private struct MicrophonesPanel: View {
         DeviceSectionView(
             devices: audioManager.inputDevices,
             currentDeviceId: audioManager.currentInputId,
-            emptyMessage: "No microphones connected",
+            ignoredDevices: audioManager.hiddenInputDevices,
+            type: .input,
             onMove: audioManager.moveInputDevice,
-            onSelect: audioManager.setInputDevice,
+            onSelect: audioManager.selectDevice,
             onHide: audioManager.hideDevice,
             onRename: audioManager.renameDevice,
             onRestoreName: audioManager.restoreOriginalName
         ) {
             MicVolumeSliderView()
+                .id(audioManager.currentInputId)
         }
     }
 }
@@ -89,36 +106,32 @@ private struct FooterPanel: View {
     }
 
     var body: some View {
-        LiquidGlassGroup(spacing: 8) {
-            HStack(spacing: 8) {
-                Toggle(isOn: autoSwitchBinding) {
-                    Text("Auto-switch")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                }
+        HStack(spacing: 8) {
+            Toggle("Auto-switch", isOn: autoSwitchBinding)
                 .toggleStyle(.switch)
-                .controlSize(.mini)
+                .controlSize(.small)
+                .font(.system(size: 13, weight: .medium))
+                .help("Switch to the highest-priority device when devices connect or disconnect")
 
-                Spacer(minLength: 0)
+            Spacer(minLength: 0)
 
-                IgnoredDevicesMenu()
+            IgnoredDevicesMenu()
 
-                Button {
-                    NSApplication.shared.terminate(nil)
-                } label: {
-                    Image(systemName: "power")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(
-                            width: LiquidGlassMetrics.iconButtonSize,
-                            height: LiquidGlassMetrics.iconButtonSize
-                        )
-                }
-                .liquidGlassIconButtonStyle()
-                .keyboardShortcut("q")
-                .accessibilityLabel("Quit AudioPriority")
+            Button {
+                NSApplication.shared.terminate(nil)
+            } label: {
+                Image(systemName: "power")
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: LiquidGlassMetrics.iconButtonSize, height: LiquidGlassMetrics.iconButtonSize)
+                    .contentShape(Rectangle())
             }
-            .padding(.leading, 10)
+            .buttonStyle(.plain)
+            .keyboardShortcut("q")
+            .accessibilityLabel("Quit AudioPriority")
+            .help("Quit AudioPriority")
         }
+        .padding(.leading, LiquidGlassMetrics.panelPadding)
+        .padding(.trailing, 6)
     }
 }
 
@@ -140,7 +153,10 @@ struct OutputVolumeSliderView: View {
     var body: some View {
         SmoothVolumeSlider(
             title: "Speakers",
-            icon: volumeIcon,
+            icon: audioManager.isOutputMuted == true ? "speaker.slash.fill" : volumeIcon,
+            isMuted: audioManager.isOutputMuted,
+            muteLabel: audioManager.isOutputMuted == true ? "Unmute speakers" : "Mute speakers",
+            onToggleMute: { audioManager.toggleMute(for: .output) },
             accessibilityLabel: "Output volume",
             lockAccessibilityLabel: audioManager.isOutputVolumeLocked
                 ? "Unlock speaker volume"
@@ -160,7 +176,10 @@ struct MicVolumeSliderView: View {
     var body: some View {
         SmoothVolumeSlider(
             title: "Microphones",
-            icon: audioManager.micVolume <= VolumeConstants.minVolume ? "mic.slash.fill" : "mic.fill",
+            icon: audioManager.isInputMuted == true ? "mic.slash.fill" : "mic.fill",
+            isMuted: audioManager.isInputMuted,
+            muteLabel: audioManager.isInputMuted == true ? "Unmute microphone" : "Mute microphone",
+            onToggleMute: { audioManager.toggleMute(for: .input) },
             accessibilityLabel: "Microphone volume",
             lockAccessibilityLabel: audioManager.isInputVolumeLocked
                 ? "Unlock microphone volume"
@@ -179,6 +198,11 @@ struct SmoothVolumeSlider: View {
 
     let title: LocalizedStringResource
     let icon: String
+    let isMuted: Bool?
+    let muteLabel: LocalizedStringResource
+    let onToggleMute: () -> Bool
+    @State private var muteFailed = false
+    @State private var isHoveringMute = false
     let accessibilityLabel: LocalizedStringResource
     let lockAccessibilityLabel: LocalizedStringResource
     let value: Float
@@ -187,54 +211,43 @@ struct SmoothVolumeSlider: View {
     let onChange: (Float) -> Void
     let onToggleLock: () -> Void
 
-    @State private var sliderValue: Double
-    @State private var isEditing = false
-    @State private var pendingUpdate: DispatchWorkItem?
-
-    init(
-        title: LocalizedStringResource,
-        icon: String,
-        accessibilityLabel: LocalizedStringResource,
-        lockAccessibilityLabel: LocalizedStringResource,
-        value: Float,
-        isAvailable: Bool,
-        isLocked: Bool,
-        onChange: @escaping (Float) -> Void,
-        onToggleLock: @escaping () -> Void
-    ) {
-        self.title = title
-        self.icon = icon
-        self.accessibilityLabel = accessibilityLabel
-        self.lockAccessibilityLabel = lockAccessibilityLabel
-        self.value = value
-        self.isAvailable = isAvailable
-        self.isLocked = isLocked
-        self.onChange = onChange
-        self.onToggleLock = onToggleLock
-        _sliderValue = State(initialValue: Double(value))
-    }
-
-    private var displayValue: Float {
-        isEditing ? Float(sliderValue) : value
-    }
-
     private var percentText: String {
         if !isAvailable {
             return "-"
         }
-        let percent = Int((displayValue * VolumeConstants.percentScale).rounded())
+        let percent = Int((value * VolumeConstants.percentScale).rounded())
         return "\(percent)%"
     }
 
     var body: some View {
         VStack(spacing: 6) {
             HStack(spacing: 6) {
-                LiquidGlassAudioIcon(systemName: icon)
-                    .contentTransition(.symbolEffect(.replace))
-                    .animation(
-                        reduceMotion ? nil : .easeInOut(duration: 0.15),
-                        value: icon
-                    )
+                Button {
+                    muteFailed = !onToggleMute()
+                } label: {
+                    LiquidGlassAudioIcon(systemName: icon)
+                        .foregroundStyle(isMuted == true ? Color.red : Color.primary)
+                        .contentTransition(
+                            reduceMotion ? .identity : .symbolEffect(.replace, options: .speed(VolumeConstants.muteAnimationSpeed))
+                        )
+                        .animation(
+                            reduceMotion ? nil : .easeInOut(duration: 0.15).speed(VolumeConstants.muteAnimationSpeed),
+                            value: isMuted
+                        )
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: icon)
+                        .padding(4)
+                        .background(Color.primary.opacity(isHoveringMute && isMuted != nil ? 0.1 : 0), in: Circle())
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { isHoveringMute = $0 }
+                .padding(-4)
+                .disabled(isMuted == nil)
+                .accessibilityLabel(muteLabel)
+                .help(isMuted == nil ? Text("Mute unavailable on this device") : Text(muteLabel))
+                .alert("Could not change mute on this device.", isPresented: $muteFailed) {
+                    Button("OK", role: .cancel) {}
+                }
 
                 Text(title)
                     .font(.system(size: 13, weight: .semibold))
@@ -244,14 +257,14 @@ struct SmoothVolumeSlider: View {
                 Text(percentText)
                     .font(.system(size: 12, weight: .medium))
                     .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.primary)
                     .frame(width: VolumeConstants.percentTextWidth, alignment: .trailing)
                     .accessibilityHidden(true)
 
                 Button(action: onToggleLock) {
                     Image(systemName: isLocked ? "lock.fill" : "lock.open")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(isLocked ? Color.accentColor : Color.secondary.opacity(0.6))
+                        .foregroundStyle(isLocked ? Color.accentColor : Color.secondary)
                         .frame(
                             width: LiquidGlassMetrics.audioIconSize,
                             height: LiquidGlassMetrics.audioIconSize
@@ -261,59 +274,41 @@ struct SmoothVolumeSlider: View {
                 .buttonStyle(.plain)
                 .disabled(!isAvailable && !isLocked)
                 .accessibilityLabel(lockAccessibilityLabel)
+                .help(Text(lockAccessibilityLabel))
             }
 
-            Slider(
-                value: $sliderValue,
-                in: VolumeConstants.range,
-                onEditingChanged: { editing in
-                    isEditing = editing
-                    if !editing {
-                        pendingUpdate?.cancel()
-                        onChange(Float(sliderValue))
-                    }
-                }
-            )
-            .controlSize(.small)
-            .tint(.secondary)
-            .disabled(!isAvailable || isLocked)
-            .accessibilityLabel(accessibilityLabel)
-            .accessibilityValue(percentText)
-            .accessibilityHint(isLocked ? "Volume locked" : "")
-        }
-        .onChange(of: sliderValue) { _, newValue in
-            if isEditing {
-                scheduleUpdate(newValue)
+            if isAvailable && isLocked {
+                Slider(value: .constant(value))
+                    .controlSize(.small)
+                    .allowsHitTesting(false)
+                    .focusable(false)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(accessibilityLabel)
+                    .accessibilityValue("\(percentText), locked")
+            } else {
+                Slider(value: Binding(get: { value }, set: { onChange($0) }))
+                    .controlSize(.small)
+                    .disabled(!isAvailable)
+                    .accessibilityLabel(accessibilityLabel)
+                    .accessibilityValue(isAvailable ? percentText : "Volume unavailable")
             }
         }
-        .onChange(of: value) { _, newValue in
-            if !isEditing {
-                withAnimation(
-                    reduceMotion
-                        ? nil
-                        : .linear(duration: VolumeConstants.smoothAnimationDuration)
-                ) {
-                    sliderValue = Double(newValue)
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button(action: onToggleLock) {
+                Label {
+                    Text(lockAccessibilityLabel)
+                } icon: {
+                    Image(systemName: isLocked ? "lock.open" : "lock")
                 }
             }
+            .disabled(!isAvailable && !isLocked)
         }
         .onScrollWheel { delta in
             guard isAvailable, !isLocked else { return }
             let newVolume = value + Float(delta) * VolumeConstants.scrollStep
             onChange(max(VolumeConstants.minVolume, min(VolumeConstants.maxVolume, newVolume)))
         }
-    }
-
-    private func scheduleUpdate(_ newValue: Double) {
-        pendingUpdate?.cancel()
-        let workItem = DispatchWorkItem {
-            onChange(Float(newValue))
-        }
-        pendingUpdate = workItem
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + VolumeConstants.updateDebounceInterval,
-            execute: workItem
-        )
     }
 }
 
@@ -358,7 +353,8 @@ extension View {
 struct DeviceSectionView<Header: View>: View {
     let devices: [AudioDevice]
     let currentDeviceId: AudioObjectID?
-    let emptyMessage: LocalizedStringResource
+    let ignoredDevices: [AudioDevice]
+    let type: AudioDeviceType
     let onMove: (IndexSet, Int) -> Void
     let onSelect: (AudioDevice) -> Void
     var onHide: ((AudioDevice) -> Void)?
@@ -368,15 +364,21 @@ struct DeviceSectionView<Header: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            header
-
-            if devices.isEmpty {
-                Text(emptyMessage)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            if devices.isEmpty && ignoredDevices.isEmpty {
+                Label {
+                    Text(type == .input ? "No microphones connected" : "No speakers connected")
+                } icon: {
+                    LiquidGlassAudioIcon(systemName: type == .input ? "mic.fill" : "speaker.fill")
+                }
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 6)
             } else {
+                header
+            }
+
+            if !devices.isEmpty {
                 DeviceListView(
                     devices: devices,
                     currentDeviceId: currentDeviceId,
@@ -386,10 +388,41 @@ struct DeviceSectionView<Header: View>: View {
                     onRename: onRename,
                     onRestoreName: onRestoreName
                 )
+            } else if !ignoredDevices.isEmpty {
+                IgnoredDeviceRecovery(type: type, devices: ignoredDevices)
             }
         }
         .padding(LiquidGlassMetrics.panelPadding)
         .liquidGlassPanel(cornerRadius: LiquidGlassMetrics.panelCornerRadius)
+    }
+}
+
+private struct IgnoredDeviceRecovery: View {
+    @Environment(AudioManager.self) private var audioManager
+    let type: AudioDeviceType
+    let devices: [AudioDevice]
+
+    var body: some View {
+        HStack {
+            Label(type == .input ? "All microphones ignored" : "All speakers ignored", systemImage: "eye.slash")
+                .foregroundStyle(.secondary)
+            Spacer()
+            if devices.count == 1, let device = devices.first {
+                Button("Show") {
+                    audioManager.unhideDevice(device)
+                }
+                .help("Show \(device.name)")
+                .accessibilityLabel("Show \(device.name)")
+            } else {
+                Menu("Show") {
+                    RestoreDeviceButtons(devices: devices)
+                }
+                .fixedSize()
+                .accessibilityLabel(type == .input ? "Show a microphone" : "Show a speaker")
+            }
+        }
+        .font(.system(size: 12))
+        .controlSize(.small)
     }
 }
 
@@ -406,17 +439,26 @@ struct IgnoredDevicesMenu: View {
                 ignoredSection("Speakers", devices: audioManager.hiddenSpeakerDevices)
                 ignoredSection("Microphones", devices: audioManager.hiddenInputDevices)
             } label: {
-                Label("\(ignoredCount) ignored", systemImage: "eye.slash")
-                    .font(.system(size: 11, weight: .medium))
-                    .frame(height: LiquidGlassMetrics.iconButtonSize)
+                HStack(spacing: 5) {
+                    Image(systemName: "eye.slash")
+                    Text("\(ignoredCount) ignored")
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                }
+                .font(.system(size: 12))
+                .frame(height: LiquidGlassMetrics.iconButtonSize)
+                .contentShape(Rectangle())
             }
             .menuStyle(.button)
             .menuIndicator(.hidden)
-            .buttonStyle(.glass)
-            .buttonBorderShape(.capsule)
-            .foregroundStyle(.secondary)
-            .fixedSize()
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.primary.opacity(0.8))
+            .accessibilityLabel("\(ignoredCount) ignored devices")
+            .help("Show ignored devices")
             .accessibilityHint("Choose a device to stop ignoring it")
+
+            Divider()
+                .frame(height: 14)
         }
     }
 
@@ -424,13 +466,22 @@ struct IgnoredDevicesMenu: View {
     private func ignoredSection(_ title: LocalizedStringKey, devices: [AudioDevice]) -> some View {
         if !devices.isEmpty {
             Section(title) {
-                ForEach(devices) { device in
-                    Button {
-                        audioManager.unhideDevice(device)
-                    } label: {
-                        Label(device.name, systemImage: "eye")
-                    }
-                }
+                RestoreDeviceButtons(devices: devices)
+            }
+        }
+    }
+}
+
+private struct RestoreDeviceButtons: View {
+    @Environment(AudioManager.self) private var audioManager
+    let devices: [AudioDevice]
+
+    var body: some View {
+        ForEach(devices) { device in
+            Button {
+                audioManager.unhideDevice(device)
+            } label: {
+                Label(device.name, systemImage: "eye")
             }
         }
     }

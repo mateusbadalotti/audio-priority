@@ -12,6 +12,7 @@ struct AudioPriorityApp: App {
                 .environment(audioManager)
         } label: {
             Image(systemName: "speaker.wave.2.fill")
+                .accessibilityLabel("AudioPriority")
         }
         .menuBarExtraStyle(.window)
     }
@@ -33,8 +34,11 @@ final class AudioManager {
     var currentOutputId: AudioObjectID?
     var volume: Float = 0
     var micVolume: Float = 0
-    var isOutputVolumeAvailable: Bool = true
-    var isInputVolumeAvailable: Bool = true
+    private(set) var isInputMuted: Bool?
+    private(set) var isOutputMuted: Bool?
+    var failedSelection: AudioDevice?
+    var isOutputVolumeAvailable: Bool = false
+    var isInputVolumeAvailable: Bool = false
     private(set) var lockedInputVolumes: [String: Float] = [:]
     private(set) var lockedOutputVolumes: [String: Float] = [:]
     private let defaults = UserDefaults.standard
@@ -42,7 +46,7 @@ final class AudioManager {
     private let deviceService = AudioDeviceService()
     private let priorityManager = PriorityManager()
     private var cachedDevices: [AudioDevice] = []
-    private var pendingDeviceRefresh: DispatchWorkItem?
+    private var pendingDeviceRefresh: Task<Void, Never>?
     private var pendingVolumeRefresh: DispatchWorkItem?
 
     private enum RefreshConstants {
@@ -59,75 +63,74 @@ final class AudioManager {
         lockedVolume(for: .input) != nil
     }
 
-    func refreshVolume() {
-        if let volume = deviceService.getOutputVolume() {
-            self.volume = volume
-            isOutputVolumeAvailable = true
-        } else {
-            isOutputVolumeAvailable = false
-        }
-    }
-
-    func refreshMicVolume() {
-        if let volume = deviceService.getInputVolume() {
-            micVolume = volume
-            isInputVolumeAvailable = true
-        } else {
-            isInputVolumeAvailable = false
-        }
+    func toggleMute(for type: AudioDeviceType) -> Bool {
+        guard let device = currentDevice(for: type) else { return false }
+        let success = deviceService.toggleMute(for: device)
+        refreshDefaults()
+        return success
     }
 
     func setVolume(_ newVolume: Float) {
-        guard !isOutputVolumeLocked else { return }
-        volume = newVolume
-        deviceService.setOutputVolume(newVolume)
+        guard !isOutputVolumeLocked, let device = currentDevice(for: .output) else { return }
+        if deviceService.setVolume(newVolume, for: device) {
+            volume = newVolume
+        } else {
+            refreshDefaults()
+        }
     }
 
     func setMicVolume(_ newVolume: Float) {
-        guard !isInputVolumeLocked else { return }
-        micVolume = newVolume
-        deviceService.setInputVolume(newVolume)
+        guard !isInputVolumeLocked, let device = currentDevice(for: .input) else { return }
+        if deviceService.setVolume(newVolume, for: device) {
+            micVolume = newVolume
+        } else {
+            refreshDefaults()
+        }
     }
 
     init() {
         isAutoSwitchEnabled = defaults.object(forKey: autoSwitchDefaultsKey) as? Bool ?? true
         lockedInputVolumes = priorityManager.lockedVolumes(for: .input)
         lockedOutputVolumes = priorityManager.lockedVolumes(for: .output)
-        performDeviceRefresh()
-        refreshVolume()
-        refreshMicVolume()
-        setupDeviceChangeListener()
-        setupVolumeListener()
-        if isAutoSwitchEnabled {
-            applyHighestPriorityInput()
-            applyHighestPriorityOutput()
+        deviceService.onDevicesChanged = { [weak self] in
+            self?.scheduleDeviceRefresh()
         }
-    }
-
-    private func setupVolumeListener() {
+        deviceService.onDefaultChanged = { [weak self] in
+            self?.refreshDefaults()
+        }
         deviceService.onVolumeChanged = { [weak self] in
             self?.scheduleVolumeRefresh()
         }
+        deviceService.startListening()
+        scheduleDeviceRefresh(delay: 0)
     }
 
-    private func handleVolumeChange() {
-        enforceCurrentVolumeLocks()
-        refreshVolume()
-        refreshMicVolume()
-    }
-
-    func refreshDevices() {
-        if cachedDevices.isEmpty {
-            performDeviceRefresh()
-            return
+    private func refreshDefaults() {
+        currentInputId = deviceService.getCurrentDefaultDevice(type: .input)
+        currentOutputId = deviceService.getCurrentDefaultDevice(type: .output)
+        isInputMuted = currentDevice(for: .input).flatMap(deviceService.isMuted)
+        isOutputMuted = currentDevice(for: .output).flatMap(deviceService.isMuted)
+        if let failedSelection, currentDevice(for: failedSelection.type)?.id == failedSelection.id {
+            self.failedSelection = nil
         }
-        applyDeviceSnapshot(cachedDevices)
+        let input = activeVolume(for: .input)
+        let output = activeVolume(for: .output)
+        isInputVolumeAvailable = input != nil
+        isOutputVolumeAvailable = output != nil
+        micVolume = input ?? 0
+        volume = output ?? 0
     }
 
     private func applyDeviceSnapshot(_ allConnectedDevices: [AudioDevice]) {
         cachedDevices = allConnectedDevices
+        let names = priorityManager.customNames()
         let displayDevices = allConnectedDevices.map { device in
-            device.renamed(to: priorityManager.customName(for: device) ?? device.originalName)
+            device.renamed(to: names[device.uid] ?? device.originalName)
+        }
+        if let failedSelection {
+            self.failedSelection = displayDevices.first {
+                $0.id == failedSelection.id && $0.type == failedSelection.type
+            }
         }
         let connectedInputs = displayDevices.filter { $0.type == .input }
         let connectedOutputs = displayDevices.filter { $0.type == .output }
@@ -157,37 +160,23 @@ final class AudioManager {
         }
         speakerDevices = priorityManager.sortByPriority(visibleOutputs, type: .output)
         hiddenSpeakerDevices = regularHiddenOutputs
-        currentInputId = deviceService.getCurrentDefaultDevice(type: .input)
-        currentOutputId = deviceService.getCurrentDefaultDevice(type: .output)
-        enforceCurrentVolumeLocks()
     }
 
-    private func performDeviceRefresh() {
-        fetchDevices { [weak self] devices in
-            self?.applyDeviceSnapshot(devices)
-        }
-    }
-
-    private func scheduleDeviceRefresh() {
+    private func scheduleDeviceRefresh(delay: TimeInterval = RefreshConstants.deviceDebounce) {
         pendingDeviceRefresh?.cancel()
-        let workItem = DispatchWorkItem { [weak self] in
-            self?.performDeviceRefreshAndApply()
-        }
-        pendingDeviceRefresh = workItem
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + RefreshConstants.deviceDebounce,
-            execute: workItem
-        )
-    }
-
-    private func performDeviceRefreshAndApply() {
-        fetchDevices { [weak self] devices in
-            guard let self else { return }
-            self.applyDeviceSnapshot(devices)
-            self.handleVolumeChange()
-            if self.isAutoSwitchEnabled {
-                self.applyHighestPriorityInput()
-                self.applyHighestPriorityOutput()
+        pendingDeviceRefresh = Task { [weak self, deviceService] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let devices = await deviceService.getDevices(),
+                  !Task.isCancelled, let self else { return }
+            let previousInputs = inputDevices.map(\.id)
+            let previousOutputs = speakerDevices.map(\.id)
+            applyDeviceSnapshot(devices)
+            refreshDefaults()
+            if previousInputs != inputDevices.map(\.id) {
+                applyPriority(for: .input)
+            }
+            if previousOutputs != speakerDevices.map(\.id) {
+                applyPriority(for: .output)
             }
         }
     }
@@ -195,7 +184,7 @@ final class AudioManager {
     private func scheduleVolumeRefresh() {
         pendingVolumeRefresh?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
-            self?.handleVolumeChange()
+            self?.refreshDefaults()
         }
         pendingVolumeRefresh = workItem
         DispatchQueue.main.asyncAfter(
@@ -206,28 +195,20 @@ final class AudioManager {
 
     func setAutoSwitchEnabled(_ enabled: Bool) {
         isAutoSwitchEnabled = enabled
-        if enabled {
-            applyHighestPriorityInput()
-            applyHighestPriorityOutput()
-        }
+        applyPriority(for: .input)
+        applyPriority(for: .output)
     }
 
     func hideDevice(_ device: AudioDevice) {
         priorityManager.hideDevice(device)
-        refreshDevices()
-        if !isAutoSwitchEnabled {
-            return
-        }
-        if device.type == .input {
-            applyHighestPriorityInput()
-        } else {
-            applyHighestPriorityOutput()
-        }
+        applyDeviceSnapshot(cachedDevices)
+        applyPriority(for: device.type)
     }
 
     func unhideDevice(_ device: AudioDevice) {
         priorityManager.unhideDevice(device)
-        refreshDevices()
+        applyDeviceSnapshot(cachedDevices)
+        applyPriority(for: device.type)
     }
 
     func renameDevice(_ device: AudioDevice, to proposedName: String) {
@@ -239,12 +220,12 @@ final class AudioManager {
         } else {
             priorityManager.setCustomName(name, for: device)
         }
-        refreshDevices()
+        applyDeviceSnapshot(cachedDevices)
     }
 
     func restoreOriginalName(for device: AudioDevice) {
         priorityManager.restoreOriginalName(for: device)
-        refreshDevices()
+        applyDeviceSnapshot(cachedDevices)
     }
 
     func toggleOutputVolumeLock() {
@@ -258,78 +239,32 @@ final class AudioManager {
     func moveInputDevice(from source: IndexSet, to destination: Int) {
         inputDevices.move(fromOffsets: source, toOffset: destination)
         priorityManager.savePriorities(inputDevices, type: .input)
-        if let topInput = inputDevices.first {
-            applyInputDevice(topInput)
-        }
+        applyPriority(for: .input)
     }
 
     func moveSpeakerDevice(from source: IndexSet, to destination: Int) {
         speakerDevices.move(fromOffsets: source, toOffset: destination)
         priorityManager.savePriorities(speakerDevices, type: .output)
-        if let topSpeaker = speakerDevices.first {
-            applyOutputDevice(topSpeaker)
+        applyPriority(for: .output)
+    }
+
+    private func applyPriority(for type: AudioDeviceType) {
+        guard isAutoSwitchEnabled else { return }
+        let devices = type == .input ? inputDevices : speakerDevices
+        if let first = devices.first {
+            selectDevice(first)
         }
     }
 
-    func setInputDevice(_ device: AudioDevice) {
-        applyInputDevice(device)
-    }
-
-    func setOutputDevice(_ device: AudioDevice) {
-        applyOutputDevice(device)
-    }
-
-    private func applyInputDevice(_ device: AudioDevice) {
-        if currentInputId == device.id {
-            return
+    func selectDevice(_ device: AudioDevice) {
+        if failedSelection?.type == device.type {
+            failedSelection = nil
         }
-        deviceService.setDefaultDevice(device.id, type: .input)
-        currentInputId = device.id
-        enforceVolumeLock(for: .input)
-        refreshMicVolume()
-    }
-
-    private func applyOutputDevice(_ device: AudioDevice) {
-        if currentOutputId == device.id {
-            return
+        guard deviceService.getCurrentDefaultDevice(type: device.type) != device.id else { return }
+        if !deviceService.setDefaultDevice(device.id, type: device.type) {
+            failedSelection = device
         }
-        deviceService.setDefaultDevice(device.id, type: .output)
-        currentOutputId = device.id
-        enforceVolumeLock(for: .output)
-        refreshVolume()
-    }
-
-    private func applyHighestPriorityInput() {
-        if let first = inputDevices.first {
-            applyInputDevice(first)
-        }
-    }
-
-    private func applyHighestPriorityOutput() {
-        if let first = speakerDevices.first {
-            applyOutputDevice(first)
-        }
-    }
-
-    private func fetchDevices(_ completion: @escaping @MainActor @Sendable ([AudioDevice]) -> Void) {
-        let service = deviceService
-        DispatchQueue.global(qos: .userInitiated).async {
-            let devices = service.getDevices()
-            Task { @MainActor in
-                completion(devices)
-            }
-        }
-    }
-
-    private func setupDeviceChangeListener() {
-        deviceService.onDevicesChanged = { [weak self] in
-            self?.handleDeviceChange()
-        }
-        deviceService.startListening()
-    }
-
-    private func handleDeviceChange() {
-        scheduleDeviceRefresh()
+        refreshDefaults()
     }
 
     private func toggleVolumeLock(for type: AudioDeviceType) {
@@ -340,10 +275,8 @@ final class AudioManager {
             lockedVolumes.removeValue(forKey: device.uid)
             priorityManager.setLockedVolume(nil, for: device)
         } else {
-            let currentVolume = type == .input
-                ? deviceService.getInputVolume()
-                : deviceService.getOutputVolume()
-            guard let currentVolume else { return }
+            guard deviceService.getCurrentDefaultDevice(type: type) == device.id,
+                  let currentVolume = deviceService.getVolume(for: device) else { return }
             lockedVolumes[device.uid] = currentVolume
             priorityManager.setLockedVolume(currentVolume, for: device)
         }
@@ -366,28 +299,12 @@ final class AudioManager {
         return lockedVolumes[device.uid]
     }
 
-    private func enforceCurrentVolumeLocks() {
-        enforceVolumeLock(for: .input)
-        enforceVolumeLock(for: .output)
-    }
-
-    private func enforceVolumeLock(for type: AudioDeviceType) {
-        guard let lockedVolume = lockedVolume(for: type) else { return }
-        let currentVolume = type == .input
-            ? deviceService.getInputVolume()
-            : deviceService.getOutputVolume()
-
-        if let currentVolume,
-           abs(currentVolume - lockedVolume) <= RefreshConstants.volumeComparisonTolerance {
-            return
-        }
-
-        if type == .input {
-            deviceService.setInputVolume(lockedVolume)
-            micVolume = lockedVolume
-        } else {
-            deviceService.setOutputVolume(lockedVolume)
-            volume = lockedVolume
-        }
+    private func activeVolume(for type: AudioDeviceType) -> Float? {
+        guard let device = currentDevice(for: type),
+              let level = deviceService.getVolume(for: device) else { return nil }
+        guard let locked = lockedVolume(for: type),
+              abs(level - locked) > RefreshConstants.volumeComparisonTolerance,
+              deviceService.setVolume(locked, for: device) else { return level }
+        return locked
     }
 }

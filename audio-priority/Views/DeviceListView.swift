@@ -12,16 +12,26 @@ struct DeviceListView: View {
     var onRename: ((AudioDevice, String) -> Void)?
     var onRestoreName: ((AudioDevice) -> Void)?
 
-    @State private var draggingIndex: Int?
-    @State private var targetIndex: Int?
+    @GestureState private var drag: (index: Int, offset: CGFloat)?
     @State private var deviceBeingRenamed: AudioDevice?
     @State private var proposedName = ""
     @State private var isRenameDialogPresented = false
 
+    private let maxVisibleRows = 6
     private let rowHeight: CGFloat = 30
     private let rowSpacing: CGFloat = 2
 
     private var rowStride: CGFloat { rowHeight + rowSpacing }
+
+    private var dropRow: Int? {
+        guard let drag else { return nil }
+        return targetRow(from: drag.index, offset: drag.offset)
+    }
+
+    private var moveAnimation: Animation? {
+        reduceMotion ? nil : .snappy(duration: 0.16)
+    }
+
     init(
         devices: [AudioDevice],
         currentDeviceId: AudioObjectID?,
@@ -41,40 +51,14 @@ struct DeviceListView: View {
     }
 
     var body: some View {
-        VStack(spacing: rowSpacing) {
-            ForEach(devices.enumerated(), id: \.element.id) { index, device in
-                DraggableDeviceRow(
-                    device: device,
-                    index: index,
-                    isSelected: device.id == currentDeviceId,
-                    onSelect: { onSelect(device) },
-                    onHide: onHide,
-                    onRename: onRename == nil ? nil : { beginRenaming(device) },
-                    onRestoreName: onRestoreName,
-                    onMoveUp: index > 0 ? { move(from: index, to: index - 1) } : nil,
-                    onMoveDown: index < devices.count - 1 ? { move(from: index, to: index + 2) } : nil,
-                    isDragging: draggingIndex == index,
-                    isDropTarget: isDropTarget(for: index),
-                    isDropTargetBelow: isDropTargetBelow(for: index),
-                    rowHeight: rowHeight,
-                    rowSpacing: rowSpacing,
-                    deviceCount: devices.count,
-                    onDragStarted: {
-                        draggingIndex = index
-                    },
-                    onTargetChanged: { newTarget in
-                        targetIndex = newTarget
-                    },
-                    onDragEnded: {
-                        performMove(fromIndex: index)
-                    }
-                )
-                .offset(y: rowOffset(for: index))
-                .zIndex(draggingIndex == index ? 100 : 0)
-                .animation(
-                    reduceMotion ? nil : .easeInOut(duration: 0.12),
-                    value: targetIndex
-                )
+        Group {
+            if devices.count > maxVisibleRows {
+                ScrollView {
+                    rows
+                }
+                .frame(height: CGFloat(maxVisibleRows) * rowStride - rowSpacing)
+            } else {
+                rows
             }
         }
         .alert(
@@ -96,6 +80,42 @@ struct DeviceListView: View {
         }
     }
 
+    private var rows: some View {
+        VStack(spacing: rowSpacing) {
+            ForEach(devices.enumerated(), id: \.element.id) { index, device in
+                DraggableDeviceRow(
+                    device: device,
+                    index: previewIndex(for: index),
+                    isSelected: device.id == currentDeviceId,
+                    onSelect: { onSelect(device) },
+                    onHide: onHide,
+                    onRename: onRename == nil ? nil : { beginRenaming(device) },
+                    onRestoreName: onRestoreName,
+                    onMoveUp: index > 0 ? { move(from: index, to: index - 1) } : nil,
+                    onMoveDown: index < devices.count - 1 ? { move(from: index, to: index + 2) } : nil,
+                    isDragging: drag?.index == index,
+                    rowHeight: rowHeight,
+                    deviceCount: devices.count
+                )
+                .gesture(dragGesture(for: index, device: device))
+                .offset(y: rowOffset(for: index))
+                .animation(drag?.index == index ? nil : moveAnimation, value: dropRow)
+                .zIndex(drag?.index == index ? 1 : 0)
+            }
+        }
+        .background(alignment: .top) {
+            if let dropRow {
+                RoundedRectangle(cornerRadius: LiquidGlassMetrics.controlCornerRadius, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.14))
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+                    .frame(height: rowHeight)
+                    .offset(y: CGFloat(dropRow) * rowStride)
+                    .animation(moveAnimation, value: dropRow)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
     private func beginRenaming(_ device: AudioDevice) {
         proposedName = device.name
         deviceBeingRenamed = device
@@ -108,33 +128,45 @@ struct DeviceListView: View {
         }
     }
 
-    private func isDropTarget(for index: Int) -> Bool {
-        guard let target = targetIndex, let dragging = draggingIndex else { return false }
-        return target == index && dragging != index && dragging != index - 1
+    func targetRow(from index: Int, offset: CGFloat) -> Int {
+        let change = Int((offset / rowStride).rounded())
+        return max(0, min(devices.count - 1, index + change))
     }
 
-    private func isDropTargetBelow(for index: Int) -> Bool {
-        guard let target = targetIndex, let dragging = draggingIndex else { return false }
-        return target == devices.count && index == devices.count - 1 && dragging != devices.count - 1
+    func moveDestination(from index: Int, offset: CGFloat) -> Int? {
+        let target = targetRow(from: index, offset: offset)
+        guard target != index else { return nil }
+        return target > index ? target + 1 : target
+    }
+
+    private func previewIndex(for index: Int) -> Int {
+        guard let drag, let target = dropRow else { return index }
+        if index == drag.index { return target }
+        if index > drag.index && index <= target { return index - 1 }
+        if index < drag.index && index >= target { return index + 1 }
+        return index
     }
 
     private func rowOffset(for index: Int) -> CGFloat {
-        guard let target = targetIndex, let dragging = draggingIndex else { return 0 }
-        if dragging < target {
-            return index > dragging && index < target ? -rowStride : 0
+        guard let drag else { return 0 }
+        if index == drag.index {
+            let top = -CGFloat(index) * rowStride
+            let bottom = CGFloat(devices.count - 1 - index) * rowStride
+            return max(top, min(bottom, drag.offset))
         }
-        if dragging > target {
-            return index >= target && index < dragging ? rowStride : 0
-        }
-        return 0
+        return CGFloat(previewIndex(for: index) - index) * rowStride
     }
 
-    private func performMove(fromIndex: Int) {
-        if let target = targetIndex, target != fromIndex {
-            onMove(IndexSet(integer: fromIndex), target)
-        }
-        draggingIndex = nil
-        targetIndex = nil
+    private func dragGesture(for index: Int, device: AudioDevice) -> some Gesture {
+        DragGesture(minimumDistance: 5, coordinateSpace: .global)
+            .updating($drag) { value, state, _ in
+                state = (index, value.translation.height)
+            }
+            .onEnded { value in
+                guard devices.indices.contains(index), devices[index].id == device.id else { return }
+                guard let target = moveDestination(from: index, offset: value.translation.height) else { return }
+                move(from: index, to: target)
+            }
     }
 }
 
@@ -151,32 +183,12 @@ struct DraggableDeviceRow: View {
     var onMoveUp: (() -> Void)?
     var onMoveDown: (() -> Void)?
     let isDragging: Bool
-    var isDropTarget: Bool = false
-    var isDropTargetBelow: Bool = false
     let rowHeight: CGFloat
-    let rowSpacing: CGFloat
     let deviceCount: Int
-    let onDragStarted: () -> Void
-    let onTargetChanged: (Int?) -> Void
-    let onDragEnded: () -> Void
 
     @State private var isHovering = false
-    @State private var lastReportedTarget: Int?
 
-    private var rowStride: CGFloat { rowHeight + rowSpacing }
-
-    private var showsHandle: Bool { isHovering || isDragging }
-
-    private func calculateTarget(offset: CGFloat) -> Int? {
-        let rowsOffset = Int(round(offset / rowStride))
-        var newTarget = index + rowsOffset
-        newTarget = max(0, min(deviceCount, newTarget))
-
-        if newTarget == index || newTarget == index + 1 {
-            return nil
-        }
-        return newTarget
-    }
+    private var showsHandle: Bool { isHovering && !isDragging }
 
     var body: some View {
         Button(action: onSelect) {
@@ -186,16 +198,12 @@ struct DraggableDeviceRow: View {
         .accessibilityLabel(device.name)
         .accessibilityValue(isSelected ? "Current device" : "Available device")
         .accessibilityHint("Priority \(index + 1) of \(deviceCount)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityActions {
-            if let onMoveUp {
-                Button("Move up", action: onMoveUp)
-            }
-            if let onMoveDown {
-                Button("Move down", action: onMoveDown)
-            }
+            deviceActions
         }
+        .help(device.hasCustomName ? "\(device.name) (\(device.originalName))" : device.name)
         .contentShape(Rectangle())
-        .gesture(dragGesture)
         .contextMenu {
             deviceActions
         }
@@ -204,6 +212,14 @@ struct DraggableDeviceRow: View {
                 moreActionsMenu
                     .padding(.trailing, 4)
                     .transition(.opacity)
+            } else if isSelected {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: LiquidGlassMetrics.iconButtonSize)
+                    .padding(.trailing, 4)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
         }
         .onHover { hovering in
@@ -287,7 +303,7 @@ struct DraggableDeviceRow: View {
 
                 Text("\(index + 1)")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(isSelected || isDragging ? Color.accentColor : Color.primary.opacity(0.55))
                     .opacity(showsHandle ? 0 : 1)
                     .scaleEffect(showsHandle ? 0.8 : 1)
             }
@@ -307,58 +323,30 @@ struct DraggableDeviceRow: View {
         }
         .padding(.horizontal, 8)
         .frame(height: rowHeight)
-        .opacity(isDragging ? 0.5 : 1.0)
         .liquidGlassRowBackground(
-            isActive: isHovering || isDragging,
+            isActive: isHovering,
             isProminent: isSelected
         )
+        .background {
+            if isDragging {
+                RoundedRectangle(cornerRadius: LiquidGlassMetrics.controlCornerRadius, style: .continuous)
+                    .fill(.regularMaterial)
+                    .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
+            }
+        }
         .animation(
             reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.7),
             value: isSelected
         )
-        .overlay(alignment: .top) {
-            if isDropTarget {
-                DropIndicatorLine()
-                    .alignmentGuide(.top) { $0[VerticalAlignment.center] }
-                    .offset(y: -rowSpacing / 2)
-                    .transition(.opacity.combined(with: .scale(scale: 0.8)))
-            }
-        }
-        .overlay(alignment: .bottom) {
-            if isDropTargetBelow {
-                DropIndicatorLine()
-                    .alignmentGuide(.bottom) { $0[VerticalAlignment.center] }
-                    .offset(y: rowSpacing / 2)
-                    .transition(.opacity.combined(with: .scale(scale: 0.8)))
-            }
-        }
         .overlay(
             RoundedRectangle(cornerRadius: LiquidGlassMetrics.controlCornerRadius, style: .continuous)
                 .stroke(isDragging ? Color.accentColor : Color.clear, lineWidth: 1.5)
         )
-        .scaleEffect(isDragging ? 1.02 : 1.0)
+        .scaleEffect(isDragging && !reduceMotion ? 0.96 : 1)
         .animation(
             reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.7),
             value: isDragging
         )
-    }
-
-    private var dragGesture: some Gesture {
-        DragGesture(minimumDistance: 5)
-            .onChanged { value in
-                if !isDragging {
-                    onDragStarted()
-                }
-                let newTarget = calculateTarget(offset: value.translation.height)
-                if newTarget != lastReportedTarget {
-                    lastReportedTarget = newTarget
-                    onTargetChanged(newTarget)
-                }
-            }
-            .onEnded { _ in
-                lastReportedTarget = nil
-                onDragEnded()
-            }
     }
 }
 
@@ -370,19 +358,5 @@ struct PriorityBar: View {
             .fill(isActive ? Color.accentColor : Color.primary.opacity(0.18))
             .frame(width: 3, height: isActive ? 16 : 8)
             .accessibilityHidden(true)
-    }
-}
-
-struct DropIndicatorLine: View {
-    var body: some View {
-        HStack(spacing: 0) {
-            Circle()
-                .fill(Color.accentColor)
-                .frame(width: 6, height: 6)
-            Rectangle()
-                .fill(Color.accentColor)
-                .frame(height: 2)
-        }
-        .padding(.horizontal, 2)
     }
 }

@@ -4,13 +4,15 @@ import AudioToolbox
 
 final class AudioDeviceService: @unchecked Sendable {
     var onDevicesChanged: (() -> Void)?
+    var onDefaultChanged: (() -> Void)?
     var onVolumeChanged: (() -> Void)?
 
     private var listenerBlock: AudioObjectPropertyListenerBlock?
     private var volumeListenerBlock: AudioObjectPropertyListenerBlock?
-    private var monitoredDeviceIds: Set<AudioObjectID> = []
+    private var monitoredDeviceIds: [AudioDeviceType: AudioObjectID] = [:]
 
-    func getDevices() -> [AudioDevice] {
+    @concurrent
+    func getDevices() async -> [AudioDevice]? {
         var propertyAddress = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -26,9 +28,10 @@ final class AudioDeviceService: @unchecked Sendable {
             &dataSize
         )
 
-        guard status == noErr else { return [] }
+        guard status == noErr else { return nil }
 
         let deviceCount = Int(dataSize) / MemoryLayout<AudioObjectID>.size
+        guard deviceCount > 0 else { return [] }
         var deviceIds = [AudioObjectID](repeating: 0, count: deviceCount)
 
         status = AudioObjectGetPropertyData(
@@ -40,13 +43,13 @@ final class AudioDeviceService: @unchecked Sendable {
             &deviceIds
         )
 
-        guard status == noErr else { return [] }
+        guard status == noErr else { return nil }
 
         var devices: [AudioDevice] = []
 
-        for deviceId in deviceIds {
-            let hasInput = hasStreams(deviceId: deviceId, scope: kAudioDevicePropertyScopeInput)
-            let hasOutput = hasStreams(deviceId: deviceId, scope: kAudioDevicePropertyScopeOutput)
+        for deviceId in deviceIds.prefix(Int(dataSize) / MemoryLayout<AudioObjectID>.size) {
+            let hasInput = canBeDefault(deviceId: deviceId, scope: kAudioDevicePropertyScopeInput)
+            let hasOutput = canBeDefault(deviceId: deviceId, scope: kAudioDevicePropertyScopeOutput)
             if !hasInput && !hasOutput {
                 continue
             }
@@ -88,10 +91,10 @@ final class AudioDeviceService: @unchecked Sendable {
             &deviceId
         )
 
-        return status == noErr ? deviceId : nil
+        return status == noErr && deviceId != kAudioObjectUnknown ? deviceId : nil
     }
 
-    func setDefaultDevice(_ deviceId: AudioObjectID, type: AudioDeviceType) {
+    func setDefaultDevice(_ deviceId: AudioObjectID, type: AudioDeviceType) -> Bool {
         let selector: AudioObjectPropertySelector = type == .input
             ? kAudioHardwarePropertyDefaultInputDevice
             : kAudioHardwarePropertyDefaultOutputDevice
@@ -105,82 +108,74 @@ final class AudioDeviceService: @unchecked Sendable {
         var mutableDeviceId = deviceId
         let dataSize = UInt32(MemoryLayout<AudioObjectID>.size)
 
-        AudioObjectSetPropertyData(
+        return AudioObjectSetPropertyData(
             AudioObjectID(kAudioObjectSystemObject),
             &propertyAddress,
             0,
             nil,
             dataSize,
             &mutableDeviceId
-        )
+        ) == noErr
     }
 
-    func getOutputVolume() -> Float? {
-        guard let deviceId = getCurrentDefaultDevice(type: .output) else { return nil }
-        return getDeviceVolume(deviceId, scope: kAudioDevicePropertyScopeOutput)
-    }
-
-    func getInputVolume() -> Float? {
-        guard let deviceId = getCurrentDefaultDevice(type: .input) else { return nil }
-        return getDeviceVolume(deviceId, scope: kAudioDevicePropertyScopeInput)
-    }
-
-    func setOutputVolume(_ volume: Float) {
-        guard let deviceId = getCurrentDefaultDevice(type: .output) else { return }
-
-        var propertyAddress = AudioObjectPropertyAddress(
+    private func volumeAddress(for type: AudioDeviceType) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
             mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-            mScope: kAudioDevicePropertyScopeOutput,
+            mScope: type == .input ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput,
             mElement: kAudioObjectPropertyElementMain
         )
+    }
 
-        var mutableVolume = volume
-        let dataSize = UInt32(MemoryLayout<Float32>.size)
+    private func muteAddress(for type: AudioDeviceType) -> AudioObjectPropertyAddress {
+        var address = volumeAddress(for: type)
+        address.mSelector = kAudioDevicePropertyMute
+        return address
+    }
 
-        AudioObjectSetPropertyData(
-            deviceId,
-            &propertyAddress,
+    func isMuted(for device: AudioDevice) -> Bool? {
+        var address = muteAddress(for: device.type)
+        var writable: DarwinBoolean = false
+        guard AudioObjectIsPropertySettable(device.id, &address, &writable) == noErr,
+              writable.boolValue else { return nil }
+        var muted: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(device.id, &address, 0, nil, &size, &muted) == noErr else { return nil }
+        return muted != 0
+    }
+
+    func toggleMute(for device: AudioDevice) -> Bool {
+        guard let muted = isMuted(for: device),
+              getCurrentDefaultDevice(type: device.type) == device.id else { return false }
+        var address = muteAddress(for: device.type)
+        var value: UInt32 = muted ? 0 : 1
+        return AudioObjectSetPropertyData(device.id, &address, 0, nil, UInt32(MemoryLayout<UInt32>.size), &value) == noErr
+    }
+
+    func setVolume(_ volume: Float, for device: AudioDevice) -> Bool {
+        guard volume.isFinite, getCurrentDefaultDevice(type: device.type) == device.id else { return false }
+        var address = volumeAddress(for: device.type)
+        var level = max(0, min(1, volume))
+        return AudioObjectSetPropertyData(
+            device.id,
+            &address,
             0,
             nil,
-            dataSize,
-            &mutableVolume
-        )
+            UInt32(MemoryLayout<Float32>.size),
+            &level
+        ) == noErr
     }
 
-    func setInputVolume(_ volume: Float) {
-        guard let deviceId = getCurrentDefaultDevice(type: .input) else { return }
-
-        var propertyAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-            mScope: kAudioDevicePropertyScopeInput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-
-        var mutableVolume = volume
-        let dataSize = UInt32(MemoryLayout<Float32>.size)
-
-        AudioObjectSetPropertyData(
-            deviceId,
-            &propertyAddress,
-            0,
-            nil,
-            dataSize,
-            &mutableVolume
-        )
-    }
-
-    private func getDeviceVolume(_ deviceId: AudioObjectID, scope: AudioObjectPropertyScope) -> Float? {
-        var propertyAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-            mScope: scope,
-            mElement: kAudioObjectPropertyElementMain
-        )
+    func getVolume(for device: AudioDevice) -> Float? {
+        var propertyAddress = volumeAddress(for: device.type)
+        var writable: DarwinBoolean = false
+        guard AudioObjectIsPropertySettable(device.id, &propertyAddress, &writable) == noErr,
+              writable.boolValue else { return nil }
 
         var volume: Float32 = 0
         var dataSize = UInt32(MemoryLayout<Float32>.size)
 
         let status = AudioObjectGetPropertyData(
-            deviceId,
+            device.id,
             &propertyAddress,
             0,
             nil,
@@ -190,7 +185,7 @@ final class AudioDeviceService: @unchecked Sendable {
 
         guard status == noErr else { return nil }
         // Some devices report a -inf dB (silent) gain as an infinite volume.
-        return volume.isFinite ? volume : 0
+        return volume.isFinite ? max(0, min(1, volume)) : 0
     }
 
     func startListening() {
@@ -200,9 +195,14 @@ final class AudioDeviceService: @unchecked Sendable {
             mElement: kAudioObjectPropertyElementMain
         )
 
-        listenerBlock = { [weak self] _, _ in
-            self?.onDevicesChanged?()
+        listenerBlock = { [weak self] count, addresses in
+            let changes = UnsafeBufferPointer(start: addresses, count: Int(count))
             self?.updateVolumeListeners()
+            if changes.contains(where: { $0.mSelector == kAudioHardwarePropertyDevices }) {
+                self?.onDevicesChanged?()
+            } else {
+                self?.onDefaultChanged?()
+            }
         }
 
         AudioObjectAddPropertyListenerBlock(
@@ -240,77 +240,37 @@ final class AudioDeviceService: @unchecked Sendable {
         updateVolumeListeners()
     }
 
-    func updateVolumeListeners() {
-        removeVolumeListeners()
-
-        let inputId = getCurrentDefaultDevice(type: .input)
-        let outputId = getCurrentDefaultDevice(type: .output)
-        let deviceIds = Set([inputId, outputId].compactMap { $0 })
-
-        guard !deviceIds.isEmpty else { return }
-
-        volumeListenerBlock = { [weak self] _, _ in
+    private func updateVolumeListeners() {
+        let block: AudioObjectPropertyListenerBlock = volumeListenerBlock ?? { [weak self] _, _ in
             self?.onVolumeChanged?()
         }
+        volumeListenerBlock = block
 
-        for deviceId in deviceIds {
-            var didAddListener = false
-
-            if hasStreams(deviceId: deviceId, scope: kAudioDevicePropertyScopeOutput) {
-                var volumeAddress = AudioObjectPropertyAddress(
-                    mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-                    mScope: kAudioDevicePropertyScopeOutput,
-                    mElement: kAudioObjectPropertyElementMain
-                )
-                AudioObjectAddPropertyListenerBlock(
-                    deviceId,
-                    &volumeAddress,
-                    DispatchQueue.main,
-                    volumeListenerBlock!
-                )
-                didAddListener = true
-            }
-
-            if hasStreams(deviceId: deviceId, scope: kAudioDevicePropertyScopeInput) {
-                var volumeAddress = AudioObjectPropertyAddress(
-                    mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-                    mScope: kAudioDevicePropertyScopeInput,
-                    mElement: kAudioObjectPropertyElementMain
-                )
-                AudioObjectAddPropertyListenerBlock(
-                    deviceId,
-                    &volumeAddress,
-                    DispatchQueue.main,
-                    volumeListenerBlock!
-                )
-                didAddListener = true
-            }
-
-            if didAddListener {
-                monitoredDeviceIds.insert(deviceId)
+        for type in [AudioDeviceType.input, .output] {
+            let current = getCurrentDefaultDevice(type: type)
+            guard monitoredDeviceIds[type] != current else { continue }
+            let previous = monitoredDeviceIds.removeValue(forKey: type)
+            for var address in [volumeAddress(for: type), muteAddress(for: type)] {
+                if let previous {
+                    AudioObjectRemovePropertyListenerBlock(previous, &address, DispatchQueue.main, block)
+                }
+                if let current, AudioObjectAddPropertyListenerBlock(current, &address, DispatchQueue.main, block) == noErr {
+                    monitoredDeviceIds[type] = current
+                }
             }
         }
     }
 
     private func removeVolumeListeners() {
         guard let block = volumeListenerBlock else { return }
-
-        for deviceId in monitoredDeviceIds {
-            var volumeAddress = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
-                mScope: kAudioDevicePropertyScopeOutput,
-                mElement: kAudioObjectPropertyElementMain
-            )
-            AudioObjectRemovePropertyListenerBlock(deviceId, &volumeAddress, DispatchQueue.main, block)
-
-            volumeAddress.mScope = kAudioDevicePropertyScopeInput
-            AudioObjectRemovePropertyListenerBlock(deviceId, &volumeAddress, DispatchQueue.main, block)
+        for (type, deviceId) in monitoredDeviceIds {
+            for var address in [volumeAddress(for: type), muteAddress(for: type)] {
+                AudioObjectRemovePropertyListenerBlock(deviceId, &address, DispatchQueue.main, block)
+            }
         }
-
         monitoredDeviceIds.removeAll()
         volumeListenerBlock = nil
     }
-
 
     func stopListening() {
         removeVolumeListeners()
@@ -355,6 +315,19 @@ final class AudioDeviceService: @unchecked Sendable {
         )
 
         listenerBlock = nil
+    }
+
+    private func canBeDefault(deviceId: AudioObjectID, scope: AudioObjectPropertyScope) -> Bool {
+        guard hasStreams(deviceId: deviceId, scope: scope) else { return false }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceCanBeDefaultDevice,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var allowed: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(deviceId, &address, 0, nil, &size, &allowed)
+        return status != noErr || allowed != 0
     }
 
     private func hasStreams(deviceId: AudioObjectID, scope: AudioObjectPropertyScope) -> Bool {

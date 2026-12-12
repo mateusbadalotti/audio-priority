@@ -1,7 +1,11 @@
 import Foundation
 
 final class PriorityManager {
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
 
     private let inputPrioritiesKey = "inputPriorities"
     private let outputPrioritiesKey = "speakerPriorities"
@@ -10,10 +14,6 @@ final class PriorityManager {
     private let customNamesKey = "customDeviceNames"
     private let lockedInputVolumesKey = "lockedMicVolumes"
     private let lockedOutputVolumesKey = "lockedSpeakerVolumes"
-
-    func customName(for device: AudioDevice) -> String? {
-        customNames()[device.uid]
-    }
 
     func setCustomName(_ name: String, for device: AudioDevice) {
         var names = customNames()
@@ -32,7 +32,7 @@ final class PriorityManager {
         let values = defaults.dictionary(forKey: key) ?? [:]
 
         return values.reduce(into: [:]) { result, item in
-            if let number = item.value as? NSNumber {
+            if let number = item.value as? NSNumber, (0...1).contains(number.floatValue) {
                 result[item.key] = number.floatValue
             }
         }
@@ -45,14 +45,8 @@ final class PriorityManager {
         defaults.set(values, forKey: key)
     }
 
-    private func customNames() -> [String: String] {
-        let values = defaults.dictionary(forKey: customNamesKey) ?? [:]
-
-        return values.reduce(into: [:]) { result, item in
-            if let name = item.value as? String {
-                result[item.key] = name
-            }
-        }
+    func customNames() -> [String: String] {
+        defaults.dictionary(forKey: customNamesKey)?.compactMapValues { $0 as? String } ?? [:]
     }
 
     func hiddenUIDs(for type: AudioDeviceType) -> Set<String> {
@@ -104,15 +98,19 @@ final class PriorityManager {
 
     func savePriorities(_ devices: [AudioDevice], type: AudioDeviceType) {
         let key = type == .input ? inputPrioritiesKey : outputPrioritiesKey
-        let uids = devices.map { $0.uid }
-        defaults.set(uids, forKey: key)
+        let visible = devices.map(\.uid)
+        let visibleUIDs = Set(visible)
+        var reordered = visible.makeIterator()
+        var priorities = priorityList(for: type).map { uid in
+            visibleUIDs.contains(uid) ? reordered.next() ?? uid : uid
+        }
+        priorities.append(contentsOf: reordered)
+        defaults.set(priorities, forKey: key)
     }
 
     private func priorityList(for type: AudioDeviceType) -> [String] {
-        if type == .input {
-            return defaults.array(forKey: inputPrioritiesKey) as? [String] ?? []
-        }
-
-        return defaults.array(forKey: outputPrioritiesKey) as? [String] ?? []
+        let key = type == .input ? inputPrioritiesKey : outputPrioritiesKey
+        var seen = Set<String>()
+        return (defaults.stringArray(forKey: key) ?? []).filter { seen.insert($0).inserted }
     }
 }

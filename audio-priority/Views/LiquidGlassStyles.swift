@@ -11,25 +11,6 @@ enum LiquidGlassMetrics {
     static let audioIconSize: CGFloat = 18
 }
 
-struct LiquidGlassGroup<Content: View>: View {
-    let spacing: CGFloat
-    @ViewBuilder let content: Content
-
-    init(
-        spacing: CGFloat,
-        @ViewBuilder content: () -> Content
-    ) {
-        self.spacing = spacing
-        self.content = content()
-    }
-
-    var body: some View {
-        GlassEffectContainer(spacing: spacing) {
-            content
-        }
-    }
-}
-
 struct LiquidGlassAudioIcon: View {
     let systemName: String
     var size: CGFloat = LiquidGlassMetrics.audioIconSize
@@ -39,7 +20,6 @@ struct LiquidGlassAudioIcon: View {
         Image(systemName: systemName)
             .symbolRenderingMode(.hierarchical)
             .font(.system(size: symbolSize, weight: .medium))
-            .foregroundStyle(.secondary)
             .frame(width: size, height: size)
             .accessibilityHidden(true)
     }
@@ -88,11 +68,5 @@ extension View {
 
     func liquidGlassRowBackground(isActive: Bool, isProminent: Bool = false) -> some View {
         modifier(LiquidGlassRowBackgroundModifier(isActive: isActive, isProminent: isProminent))
-    }
-
-    func liquidGlassIconButtonStyle() -> some View {
-        buttonStyle(.glass)
-            .buttonBorderShape(.circle)
-            .foregroundStyle(.secondary)
     }
 }
