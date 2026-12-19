@@ -1,6 +1,10 @@
 import SwiftUI
 import CoreAudio
 
+extension EnvironmentValues {
+    @Entry var batteryLevels: [String: Int] = [:]
+}
+
 struct DeviceListView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -8,6 +12,7 @@ struct DeviceListView: View {
     let currentDeviceId: AudioObjectID?
     let onMove: (IndexSet, Int) -> Void
     let onSelect: (AudioDevice) -> Void
+    let onSetIcon: (DeviceIcon?, AudioDevice) -> Void
     var onHide: ((AudioDevice) -> Void)?
     var onRename: ((AudioDevice, String) -> Void)?
     var onRestoreName: ((AudioDevice) -> Void)?
@@ -37,6 +42,7 @@ struct DeviceListView: View {
         currentDeviceId: AudioObjectID?,
         onMove: @escaping (IndexSet, Int) -> Void,
         onSelect: @escaping (AudioDevice) -> Void,
+        onSetIcon: @escaping (DeviceIcon?, AudioDevice) -> Void,
         onHide: ((AudioDevice) -> Void)? = nil,
         onRename: ((AudioDevice, String) -> Void)? = nil,
         onRestoreName: ((AudioDevice) -> Void)? = nil
@@ -45,6 +51,7 @@ struct DeviceListView: View {
         self.currentDeviceId = currentDeviceId
         self.onMove = onMove
         self.onSelect = onSelect
+        self.onSetIcon = onSetIcon
         self.onHide = onHide
         self.onRename = onRename
         self.onRestoreName = onRestoreName
@@ -88,6 +95,7 @@ struct DeviceListView: View {
                     index: previewIndex(for: index),
                     isSelected: device.id == currentDeviceId,
                     onSelect: { onSelect(device) },
+                    onSetIcon: { onSetIcon($0, device) },
                     onHide: onHide,
                     onRename: onRename == nil ? nil : { beginRenaming(device) },
                     onRestoreName: onRestoreName,
@@ -172,11 +180,13 @@ struct DeviceListView: View {
 
 struct DraggableDeviceRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.batteryLevels) private var batteryLevels
 
     let device: AudioDevice
     let index: Int
     let isSelected: Bool
     let onSelect: () -> Void
+    let onSetIcon: (DeviceIcon?) -> Void
     var onHide: ((AudioDevice) -> Void)?
     var onRename: (() -> Void)?
     var onRestoreName: ((AudioDevice) -> Void)?
@@ -190,13 +200,23 @@ struct DraggableDeviceRow: View {
 
     private var showsHandle: Bool { isHovering && !isDragging }
 
+    private var batteryLevel: Int? {
+        BluetoothBattery.address(in: device.uid).flatMap { batteryLevels[$0] }
+    }
+
+    private var deviceStatus: String {
+        let status = isSelected ? "Current device" : "Available device"
+        guard let batteryLevel else { return status }
+        return "\(status), battery \(batteryLevel)%"
+    }
+
     var body: some View {
         Button(action: onSelect) {
             rowContent
         }
         .buttonStyle(.plain)
         .accessibilityLabel(device.name)
-        .accessibilityValue(isSelected ? "Current device" : "Available device")
+        .accessibilityValue(deviceStatus)
         .accessibilityHint("Priority \(index + 1) of \(deviceCount)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityActions {
@@ -259,11 +279,20 @@ struct DraggableDeviceRow: View {
             }
         }
 
-        if onRename != nil || (device.hasCustomName && onRestoreName != nil) {
-            Divider()
+        Menu("Icon", systemImage: device.icon.rawValue) {
+            Picker("Icon", selection: Binding(get: { device.customIcon }, set: { onSetIcon($0) })) {
+                Label("Automatic", systemImage: device.detectedIcon.rawValue).tag(nil as DeviceIcon?)
+                Divider()
+                ForEach(DeviceIcon.allCases, id: \.self) { icon in
+                    Label(icon.title, systemImage: icon.rawValue).tag(icon as DeviceIcon?)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
         }
 
         if let onHide {
+            Divider()
             Button {
                 onHide(device)
             } label: {
@@ -313,14 +342,31 @@ struct DraggableDeviceRow: View {
                 value: isDragging
             )
 
+            LiquidGlassAudioIcon(systemName: device.icon.rawValue, symbolSize: 13)
+                .foregroundStyle(isSelected ? Color.accentColor : Color.primary.opacity(0.8))
+
             Text(device.name)
                 .font(.system(size: 13, weight: isSelected ? .medium : .regular))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .foregroundStyle(.primary)
 
-            Spacer(minLength: LiquidGlassMetrics.iconButtonSize)
+            Spacer(minLength: 0)
+
+            if let batteryLevel {
+                let symbolStep = 25
+                let charge = Int((Double(batteryLevel) / Double(symbolStep)).rounded()) * symbolStep
+                HStack(spacing: 4) {
+                    Image(systemName: "battery.\(charge)percent")
+                    Text("\(batteryLevel)%")
+                        .monospacedDigit()
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color.primary.opacity(0.8))
+                .fixedSize()
+            }
         }
+        .padding(.trailing, LiquidGlassMetrics.iconButtonSize)
         .padding(.horizontal, 8)
         .frame(height: rowHeight)
         .liquidGlassRowBackground(

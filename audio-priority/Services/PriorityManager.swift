@@ -12,6 +12,7 @@ final class PriorityManager {
     private let hiddenInputsKey = "hiddenMics"
     private let hiddenOutputsKey = "hiddenSpeakers"
     private let customNamesKey = "customDeviceNames"
+    private let customIconsKey = "customDeviceIcons"
     private let lockedInputVolumesKey = "lockedMicVolumes"
     private let lockedOutputVolumesKey = "lockedSpeakerVolumes"
 
@@ -47,6 +48,18 @@ final class PriorityManager {
 
     func customNames() -> [String: String] {
         defaults.dictionary(forKey: customNamesKey)?.compactMapValues { $0 as? String } ?? [:]
+    }
+
+    func customIcons() -> [String: DeviceIcon] {
+        defaults.dictionary(forKey: customIconsKey)?.compactMapValues {
+            ($0 as? String).flatMap(DeviceIcon.init(rawValue:))
+        } ?? [:]
+    }
+
+    func setIcon(_ icon: DeviceIcon?, for device: AudioDevice) {
+        var icons = customIcons()
+        icons[device.iconKey] = icon
+        defaults.set(icons.mapValues(\.rawValue), forKey: customIconsKey)
     }
 
     func hiddenUIDs(for type: AudioDeviceType) -> Set<String> {

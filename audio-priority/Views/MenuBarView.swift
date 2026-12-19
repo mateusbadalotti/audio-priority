@@ -16,6 +16,13 @@ private enum VolumeConstants {
 struct MenuBarView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(AudioManager.self) private var audioManager
+    @State private var batteryLevels: [String: Int] = [:]
+
+    private var bluetoothAddresses: Set<String> {
+        Set((audioManager.speakerDevices + audioManager.inputDevices).compactMap {
+            BluetoothBattery.address(in: $0.uid)
+        })
+    }
 
     var body: some View {
         VStack(spacing: LiquidGlassMetrics.sectionSpacing) {
@@ -45,6 +52,19 @@ struct MenuBarView: View {
             Color(nsColor: .windowBackgroundColor)
                 .overlay(Color.black.opacity(colorScheme == .dark ? 0.40 : 0))
         )
+        .environment(\.batteryLevels, batteryLevels)
+        .task(id: bluetoothAddresses) {
+            guard !bluetoothAddresses.isEmpty else {
+                batteryLevels = [:]
+                return
+            }
+            while !Task.isCancelled {
+                let levels = await BluetoothBattery.readLevels()
+                guard !Task.isCancelled else { return }
+                batteryLevels = levels
+                try? await Task.sleep(for: .seconds(60))
+            }
+        }
     }
 }
 
@@ -59,6 +79,7 @@ private struct SpeakersPanel: View {
             type: .output,
             onMove: audioManager.moveSpeakerDevice,
             onSelect: audioManager.selectDevice,
+            onSetIcon: audioManager.setIcon,
             onHide: audioManager.hideDevice,
             onRename: audioManager.renameDevice,
             onRestoreName: audioManager.restoreOriginalName
@@ -80,6 +101,7 @@ private struct MicrophonesPanel: View {
             type: .input,
             onMove: audioManager.moveInputDevice,
             onSelect: audioManager.selectDevice,
+            onSetIcon: audioManager.setIcon,
             onHide: audioManager.hideDevice,
             onRename: audioManager.renameDevice,
             onRestoreName: audioManager.restoreOriginalName
@@ -357,6 +379,7 @@ struct DeviceSectionView<Header: View>: View {
     let type: AudioDeviceType
     let onMove: (IndexSet, Int) -> Void
     let onSelect: (AudioDevice) -> Void
+    let onSetIcon: (DeviceIcon?, AudioDevice) -> Void
     var onHide: ((AudioDevice) -> Void)?
     var onRename: ((AudioDevice, String) -> Void)?
     var onRestoreName: ((AudioDevice) -> Void)?
@@ -384,6 +407,7 @@ struct DeviceSectionView<Header: View>: View {
                     currentDeviceId: currentDeviceId,
                     onMove: onMove,
                     onSelect: onSelect,
+                    onSetIcon: onSetIcon,
                     onHide: onHide,
                     onRename: onRename,
                     onRestoreName: onRestoreName
@@ -481,7 +505,7 @@ private struct RestoreDeviceButtons: View {
             Button {
                 audioManager.unhideDevice(device)
             } label: {
-                Label(device.name, systemImage: "eye")
+                Label(device.name, systemImage: device.icon.rawValue)
             }
         }
     }

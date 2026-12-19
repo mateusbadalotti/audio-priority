@@ -10,8 +10,10 @@ struct AudioPriorityApp: App {
         MenuBarExtra {
             MenuBarView()
                 .environment(audioManager)
+                .onAppear { audioManager.switchNotice.isMenuOpen = true }
+                .onDisappear { audioManager.switchNotice.isMenuOpen = false }
         } label: {
-            Image(systemName: "speaker.wave.2.fill")
+            Image(systemName: audioManager.outputIcon)
                 .accessibilityLabel("AudioPriority")
         }
         .menuBarExtraStyle(.window)
@@ -21,6 +23,7 @@ struct AudioPriorityApp: App {
 @Observable
 @MainActor
 final class AudioManager {
+    let switchNotice = SwitchNotice()
     var isAutoSwitchEnabled: Bool {
         didSet {
             defaults.set(isAutoSwitchEnabled, forKey: autoSwitchDefaultsKey)
@@ -57,6 +60,10 @@ final class AudioManager {
 
     var isOutputVolumeLocked: Bool {
         lockedVolume(for: .output) != nil
+    }
+
+    var outputIcon: String {
+        currentDevice(for: .output)?.icon.rawValue ?? "speaker.wave.2.fill"
     }
 
     var isInputVolumeLocked: Bool {
@@ -122,11 +129,14 @@ final class AudioManager {
     }
 
     private func applyDeviceSnapshot(_ allConnectedDevices: [AudioDevice]) {
-        cachedDevices = allConnectedDevices
         let names = priorityManager.customNames()
+        let icons = priorityManager.customIcons()
         let displayDevices = allConnectedDevices.map { device in
-            device.renamed(to: names[device.uid] ?? device.originalName)
+            var display = device.renamed(to: names[device.uid] ?? device.originalName)
+            display.customIcon = icons[device.iconKey]
+            return display
         }
+        cachedDevices = displayDevices
         if let failedSelection {
             self.failedSelection = displayDevices.first {
                 $0.id == failedSelection.id && $0.type == failedSelection.type
@@ -164,6 +174,9 @@ final class AudioManager {
 
     private func scheduleDeviceRefresh(delay: TimeInterval = RefreshConstants.deviceDebounce) {
         pendingDeviceRefresh?.cancel()
+        let notify = !cachedDevices.isEmpty && !switchNotice.isMenuOpen
+        let previousInput = currentDevice(for: .input)?.uid
+        let previousOutput = currentDevice(for: .output)?.uid
         pendingDeviceRefresh = Task { [weak self, deviceService] in
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled, let devices = await deviceService.getDevices(),
@@ -173,10 +186,10 @@ final class AudioManager {
             applyDeviceSnapshot(devices)
             refreshDefaults()
             if previousInputs != inputDevices.map(\.id) {
-                applyPriority(for: .input)
+                applyPriority(for: .input, notify: notify && previousInput != inputDevices.first?.uid)
             }
             if previousOutputs != speakerDevices.map(\.id) {
-                applyPriority(for: .output)
+                applyPriority(for: .output, notify: notify && previousOutput != speakerDevices.first?.uid)
             }
         }
     }
@@ -228,6 +241,11 @@ final class AudioManager {
         applyDeviceSnapshot(cachedDevices)
     }
 
+    func setIcon(_ icon: DeviceIcon?, for device: AudioDevice) {
+        priorityManager.setIcon(icon, for: device)
+        applyDeviceSnapshot(cachedDevices)
+    }
+
     func toggleOutputVolumeLock() {
         toggleVolumeLock(for: .output)
     }
@@ -248,11 +266,14 @@ final class AudioManager {
         applyPriority(for: .output)
     }
 
-    private func applyPriority(for type: AudioDeviceType) {
+    private func applyPriority(for type: AudioDeviceType, notify: Bool = false) {
         guard isAutoSwitchEnabled else { return }
         let devices = type == .input ? inputDevices : speakerDevices
         if let first = devices.first {
             selectDevice(first)
+            if notify, failedSelection != first {
+                switchNotice.queue(first, currentID: deviceService.getCurrentDefaultDevice)
+            }
         }
     }
 

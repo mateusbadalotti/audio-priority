@@ -57,11 +57,23 @@ final class AudioDeviceService: @unchecked Sendable {
             guard let name = getDeviceName(id: deviceId) else { continue }
             guard let uid = getDeviceUID(id: deviceId) else { continue }
 
+            let hardware = AudioHardwareDevice(id: deviceId)
+            let transport = (try? hardware.transportType) ?? kAudioDeviceTransportTypeUnknown
+            let streams = (try? hardware.streams) ?? []
+            func device(_ type: AudioDeviceType) -> AudioDevice {
+                let direction: AudioHardwareDirection = type == .input ? .input : .output
+                let terminal = try? streams.first { try $0.direction == direction }?.terminalType
+                return AudioDevice(
+                    id: deviceId, uid: uid, name: name, type: type,
+                    transport: transport, terminal: terminal ?? kAudioStreamTerminalTypeUnknown
+                )
+            }
+
             if hasInput {
-                devices.append(AudioDevice(id: deviceId, uid: uid, name: name, type: .input))
+                devices.append(device(.input))
             }
             if hasOutput {
-                devices.append(AudioDevice(id: deviceId, uid: uid, name: name, type: .output))
+                devices.append(device(.output))
             }
         }
 
@@ -397,5 +409,53 @@ final class AudioDeviceService: @unchecked Sendable {
 
     deinit {
         stopListening()
+    }
+}
+
+enum BluetoothBattery {
+    static func address(in identifier: String) -> String? {
+        guard let match = identifier.prefixMatch(of: /([0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5})(?::|$)/) else {
+            return nil
+        }
+        return match.1.uppercased().replacingOccurrences(of: "-", with: ":")
+    }
+
+    @concurrent
+    static func readLevels() async -> [String: Int] {
+        let profiler = Process()
+        profiler.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
+        profiler.arguments = ["SPBluetoothDataType", "-xml", "-timeout", "5"]
+        let output = Pipe()
+        profiler.standardOutput = output
+        do {
+            try profiler.run()
+            let data = try output.fileHandleForReading.readToEnd()
+            profiler.waitUntilExit()
+            guard profiler.terminationStatus == 0, let data else { return [:] }
+            return levels(from: data)
+        } catch {
+            return [:]
+        }
+    }
+
+    static func levels(from data: Data) -> [String: Int] {
+        guard let report = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [[String: Any]],
+              let items = report.first?["_items"] as? [[String: Any]],
+              let connected = items.first?["device_connected"] as? [[String: [String: Any]]] else { return [:] }
+
+        var levels: [String: Int] = [:]
+        for device in connected.flatMap(\.values) {
+            guard let identifier = device["device_address"] as? String,
+                  let address = address(in: identifier) else { continue }
+            func percentage(_ key: String) -> Int? {
+                guard let value = device[key] as? String,
+                      let level = Int(value.trimmingCharacters(in: CharacterSet(charactersIn: "% "))),
+                      (0...100).contains(level) else { return nil }
+                return level
+            }
+            levels[address] = percentage("device_batteryLevelMain")
+                ?? ["device_batteryLevelLeft", "device_batteryLevelRight"].compactMap(percentage).min()
+        }
+        return levels
     }
 }
