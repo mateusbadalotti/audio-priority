@@ -280,15 +280,11 @@ struct DraggableDeviceRow: View {
         }
 
         Menu("Icon", systemImage: device.icon.rawValue) {
-            Picker("Icon", selection: Binding(get: { device.customIcon }, set: { onSetIcon($0) })) {
-                Label("Automatic", systemImage: device.detectedIcon.rawValue).tag(nil as DeviceIcon?)
-                Divider()
-                ForEach(DeviceIcon.allCases, id: \.self) { icon in
-                    Label(icon.title, systemImage: icon.rawValue).tag(icon as DeviceIcon?)
-                }
+            iconOption(nil)
+            Divider()
+            ForEach(DeviceIcon.allCases, id: \.self) { icon in
+                iconOption(icon)
             }
-            .pickerStyle(.inline)
-            .labelsHidden()
         }
 
         if let onHide {
@@ -300,6 +296,25 @@ struct DraggableDeviceRow: View {
                 Label("Ignore \(deviceLabel)", systemImage: "eye.slash")
             }
         }
+    }
+
+    private func iconOption(_ icon: DeviceIcon?) -> some View {
+        let selected = device.customIcon == icon
+        let title = NSAttributedString(
+            string: icon?.title ?? "Automatic",
+            attributes: selected ? [.font: NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)] : [:]
+        )
+        return Button {
+            onSetIcon(icon)
+        } label: {
+            Label {
+                Text(AttributedString(title))
+            } icon: {
+                Image(systemName: (icon ?? device.detectedIcon).rawValue)
+            }
+        }
+        .labelStyle(.titleAndIcon)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var moreActionsMenu: some View {
