@@ -4,7 +4,24 @@ import Observation
 
 @main
 struct AudioPriorityApp: App {
-    @State private var audioManager = AudioManager()
+    @State private var audioManager: AudioManager
+
+    init() {
+        let manager = AudioManager()
+        _audioManager = State(initialValue: manager)
+        NSEvent.addLocalMonitorForEvents(matching: [.rightMouseDown, .leftMouseDown]) { event in
+            guard event.type == .rightMouseDown || event.modifierFlags.contains(.control),
+                  let window = event.window, window.level == .statusBar else { return event }
+            let menu = NSHostingMenu(rootView: AudioContextMenu(audioManager: manager))
+            menu.showsStateColumn = false
+            let menuOffset = NSPoint(x: -4, y: -6)
+            let anchor = NSPoint(x: window.frame.minX + menuOffset.x, y: window.frame.minY + menuOffset.y)
+            manager.switchNotice.isMenuOpen = true
+            menu.popUp(positioning: nil, at: anchor, in: nil)
+            manager.switchNotice.isMenuOpen = false
+            return nil
+        }
+    }
 
     var body: some Scene {
         MenuBarExtra {

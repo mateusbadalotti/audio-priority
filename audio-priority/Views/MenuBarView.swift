@@ -68,6 +68,31 @@ struct MenuBarView: View {
     }
 }
 
+struct AudioContextMenu: View {
+    let audioManager: AudioManager
+
+    var body: some View {
+        Button(audioManager.isOutputMuted == true ? "Unmute speakers" : "Mute speakers") {
+            if !audioManager.toggleMute(for: .output) { NSSound.beep() }
+        }
+        .disabled(audioManager.isOutputMuted == nil)
+        Button(audioManager.isInputMuted == true ? "Unmute microphone" : "Mute microphone") {
+            if !audioManager.toggleMute(for: .input) { NSSound.beep() }
+        }
+        .disabled(audioManager.isInputMuted == nil)
+        Button("Auto-switch") {
+            audioManager.setAutoSwitchEnabled(!audioManager.isAutoSwitchEnabled)
+        }
+        .badge(audioManager.isAutoSwitchEnabled ? Text("✓") : nil)
+        .accessibilityValue(audioManager.isAutoSwitchEnabled ? "On" : "Off")
+        Divider()
+        Button("Quit") {
+            NSApplication.shared.terminate(nil)
+        }
+        .keyboardShortcut("q")
+    }
+}
+
 private struct SpeakersPanel: View {
     @Environment(AudioManager.self) private var audioManager
 
